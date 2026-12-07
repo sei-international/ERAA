@@ -1,0 +1,155 @@
+"""
+Compare the atlite solar capacity factors (CF) with PVGIS hourly PV output for Moldova.
+
+For every grid cell in cell_region_mapping.csv, the script downloads the PVGIS hourly
+PV output for the same location and panel settings, averages both datasets per region
+(same method as the regional_avg_cf column), and compares them.
+
+Run it AFTER the solar script, from any folder.
+Results are written to the folder "pvgis_comparison".
+"""
+
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+import xarray as xr
+
+# ---------------------------------------------------------------- settings
+BASE = Path(__file__).resolve().parent                 # RES availability curves
+OUT_DIR = BASE / "solar_cf_output"                     # where the solar script saved its results
+MAPPING_FILE = OUT_DIR / "cell_region_mapping.csv"
+CF_FILE = str(OUT_DIR / "cf_solar_hourly_{year}.nc")
+CACHE_DIR = BASE / "pvgis_cache"                       # PVGIS downloads are saved here, so each cell is downloaded only once
+RESULT_DIR = BASE / "pvgis_comparison"
+
+YEARS = range(2015, 2021)          # must be inside the PVGIS database coverage (SARAH3: up to 2023)
+RADDATABASE = "PVGIS-ERA5"       #  "PVGIS-ERA5" (same weather source as atlite)
+LOSS = 14                          # total system loss in %, same as in the atlite run (0.90 x 0.956 = 0.86)
+API_URL = "https://re.jrc.ec.europa.eu/api/v5_3/seriescalc"
+
+
+def atlite_slope(lat):
+    """Tilt used by atlite's 'latitude_optimal' for latitudes 25-50 deg.
+    CHECK this against your atlite version (atlite/pv/orientation.py, make_latitude_optimal)."""
+    return 0.76 * abs(lat) + 3.1
+
+
+def get_pvgis(lat, lon):
+    """Hourly PV CF (0-1) from PVGIS for one location, for 1 kWp. Uses a local cache."""
+    CACHE_DIR.mkdir(exist_ok=True)
+    cache = CACHE_DIR / f"{RADDATABASE}_{lat:.2f}_{lon:.2f}_{YEARS[0]}_{YEARS[-1]}.csv"
+    if cache.exists():
+        return pd.read_csv(cache, index_col=0, parse_dates=True).iloc[:, 0]
+
+    params = {
+        "lat": lat,
+        "lon": lon,
+        "raddatabase": RADDATABASE,
+        "startyear": YEARS[0],
+        "endyear": YEARS[-1],
+        "pvcalculation": 1,              # calculate PV output, not only radiation
+        "peakpower": 1,                  # 1 kWp -> CF = P / 1000
+        "loss": LOSS,
+        "pvtechchoice": "crystSi",       # crystalline silicon, as atlite "CSi"
+        "mountingplace": "free",         # free-standing (not building-integrated)
+        "angle": round(atlite_slope(lat), 1),
+        "aspect": 0,                     # PVGIS: 0 = south (atlite: 180 = south)
+        "usehorizon": 0,                 # atlite does not model terrain shading
+        "outputformat": "json",
+    }
+    r = requests.get(API_URL, params=params, timeout=180)
+    r.raise_for_status()
+    hourly = pd.DataFrame(r.json()["outputs"]["hourly"])
+
+    t = pd.to_datetime(hourly["time"], format="%Y%m%d:%H%M").dt.floor("h")   # UTC, rounded to the hour
+    s = pd.Series(hourly["P"].values / 1000, index=t, name="pvgis_cf")       # W from 1 kWp -> CF
+    s.to_csv(cache)
+    time.sleep(0.5)                      # be polite to the PVGIS server
+    return s
+
+
+def load_atlite(mapping):
+    """Hourly atlite CF for all mapped cells and all YEARS (columns = cell_id)."""
+    parts = []
+    for year in YEARS:
+        with xr.open_dataarray(CF_FILE.format(year=year)) as da:
+            sel = da.sel(y=xr.DataArray(mapping["y"].values, dims="cell"),
+                         x=xr.DataArray(mapping["x"].values, dims="cell"),
+                         method="nearest").load()
+        parts.append(pd.DataFrame(sel.transpose("time", "cell").values,
+                                  index=pd.DatetimeIndex(sel.time.values),
+                                  columns=mapping["cell_id"].values))
+    return pd.concat(parts)
+
+
+def main():
+    RESULT_DIR.mkdir(exist_ok=True)
+    mapping = pd.read_csv(MAPPING_FILE)
+
+    print("Reading atlite results ...")
+    atl = load_atlite(mapping)
+
+    print(f"Downloading PVGIS ({RADDATABASE}) for {len(mapping)} cells ...")
+    pv = {}
+    for i, row in mapping.iterrows():
+        print(f"  {i + 1}/{len(mapping)}  {row['cell_id']}")
+        pv[row["cell_id"]] = get_pvgis(row["y"], row["x"])
+    pvg = pd.DataFrame(pv)
+
+    common = atl.index.intersection(pvg.index)          # hours present in both datasets
+    print(f"Comparing {len(common)} common hours")
+
+    summary, monthly, diurnal = [], {}, {}
+    for reg, grp in mapping.groupby("region"):
+        ids = grp["cell_id"].values
+        a = atl.loc[common, ids].mean(axis=1)           # regional average, as in regional_avg_cf
+        p = pvg.loc[common, ids].mean(axis=1)
+
+        summary.append({
+            "region": reg,
+            "cells": len(ids),
+            "mean_cf_atlite": a.mean(),
+            "mean_cf_pvgis": p.mean(),
+            "difference_%": 100 * (a.mean() / p.mean() - 1),
+            "hourly_correlation": a.corr(p),
+            "rmse": np.sqrt(((a - p) ** 2).mean()),
+            "corr_pvgis_shift_-1h": a.corr(p.shift(-1)),
+            "corr_pvgis_shift_+1h": a.corr(p.shift(1)),
+        })
+        monthly[reg] = pd.DataFrame({"atlite": a.groupby(a.index.month).mean(),
+                                     "pvgis": p.groupby(p.index.month).mean()})
+        diurnal[reg] = pd.DataFrame({"atlite": a.groupby(a.index.hour).mean(),
+                                     "pvgis": p.groupby(p.index.hour).mean()})
+
+    summary = pd.DataFrame(summary)
+    print("\n" + summary.round(4).to_string(index=False))
+
+    # ---- Excel: one summary sheet, then monthly and diurnal (hour of day, UTC) profiles per region
+    out = RESULT_DIR / f"atlite_vs_{RADDATABASE}_{YEARS[0]}_{YEARS[-1]}.xlsx"
+    with pd.ExcelWriter(out) as xw:
+        summary.round(4).to_excel(xw, sheet_name="summary", index=False)
+        for reg in monthly:
+            monthly[reg].round(4).rename_axis("month").to_excel(xw, sheet_name=f"{reg}_monthly"[:31])
+            diurnal[reg].round(4).rename_axis("hour_utc").to_excel(xw, sheet_name=f"{reg}_diurnal"[:31])
+
+    # ---- figure: monthly and diurnal profiles for every region
+    regs = list(monthly)
+    fig, axes = plt.subplots(len(regs), 2, figsize=(10, 2.6 * len(regs)), squeeze=False)
+    for i, reg in enumerate(regs):
+        monthly[reg].plot(ax=axes[i, 0], marker="o", title=f"{reg}: monthly mean CF")
+        diurnal[reg].plot(ax=axes[i, 1], marker="o", title=f"{reg}: mean CF by hour (UTC)")
+        axes[i, 0].set_xlabel("month")
+        axes[i, 1].set_xlabel("hour (UTC)")
+    fig.tight_layout()
+    fig.savefig(RESULT_DIR / f"atlite_vs_{RADDATABASE}_{YEARS[0]}_{YEARS[-1]}.png", dpi=150)
+    plt.close(fig)
+
+    print(f"\nWritten: {out}")
+
+
+if __name__ == "__main__":
+    main()

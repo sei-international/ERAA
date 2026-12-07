@@ -52,4 +52,7 @@ if __name__ == "__main__":
              attrs={"turbine": "Vestas V90/2000/GS (OEP id 133)",
                     "hub_height_m": TURBINE["hub_height"],
                     "cut_in_cut_out_m_s": "4 / 25",
-                    "efficiency_factor": EFFICIENCY_FACTOR})
+                    "efficiency_factor": EFFICIENCY_FACTOR}, 
+                    summary="random", seed=42)
+
+

@@ -42,34 +42,32 @@ def cell_polygons(x, y):
                 "x": xi, 
                 "geometry": box(xi - dx / 2, yi - dy / 2, xi + dx / 2, yi + dy / 2)
             })
-    cells= gpd.GeoDataFrame(rows, crs=4326) #returns GeoDataFrame with 270 cell coordinates. Each row of the DF has the cell center (y, x)and polygon shape. The DF has 3 columns.
+    cells= gpd.GeoDataFrame(rows, crs=4326) #returns GeoDataFrame with one row per cell: cell center (y, x) and polygon shape. The DF has 3 columns.
     return cells
 
 def map_cells_to_regions(cells, regions):
     c = cells.to_crs(EQUAL_AREA_CRS) #.to_crs is a method from gpd. cells is the GeoDataFrame of ERA5 grid cells. 
-    c["cell_area"] = c.area #calculates the area of each cell in km^2 and adds to as a new column to the GeoDataFrame.
+    c["cell_area"] = c.area #calculates the area of each cell in m^2 and adds to as a new column to the GeoDataFrame.
     r = regions.to_crs(EQUAL_AREA_CRS) #converts the regions GeoDataFrame to the same CRS as the cells GeoDataFrame. 
 
-    inter = gpd.overlay(c, r, how="intersection", keep_geom_type=True) #calculates the intersection of the two GeoDataFrames (cells and regions). Results in new GeoDF; 1 row/overlap. 5 columns: y, x, cell area, region, geometry (where y and x are coordinates of the cell's center, cell area is the area of the whole cell in km2, region where this cell overlaps, and geometry-- the overlapping piece with coordinates in meters)
+    inter = gpd.overlay(c, r, how="intersection", keep_geom_type=True) #calculates the intersection of the two GeoDataFrames (cells and regions). Results in new GeoDF; 1 row/overlap.
     inter["overlap_frac"] = inter.area / inter["cell_area"] #calculates % cell area is in a region 
     inter = inter[inter["overlap_frac"] > 1e-6] #removes a cell where the overlap is less than 1e-6 (ie negligible)
  
     # each cell -> region with the largest overlap
     primary = inter.loc[inter.groupby(["y", "x"])["overlap_frac"].idxmax()] #assigns each cell to the region that it is the largest share of. returns dataframe with 1 row per cell (cells cannot be in 2 regions anymore)
-    # idxmax() is a method in geopandas that returns the max value. 
    
-    primary = primary[primary["overlap_frac"] >= MIN_OVERLAP] #keeps cells whose winning share (overlap fraction) is greater than 0.25 
-    mapping = primary[["region", "y", "x", "overlap_frac"]].assign(assignment="largest_overlap") #final GeoDF that will be used to map; 4 columns, including new assignment column
+    primary = primary[primary["overlap_frac"] >= MIN_OVERLAP] #keeps cells whose winning share (overlap fraction) is at least MIN_OVERLAP 
+    mapping = primary[["region", "y", "x", "overlap_frac"]].assign(assignment="largest_overlap") #final DF that will be used to map
 
     names= []
     for yi, xi in zip(mapping["y"], mapping["x"]):
             names.append(f"{yi:.2f}N_{xi:.2f}E")
     mapping["cell_id"]= names #creates a list of cell names based on the coordinates of the cell center.
 
-
     mapping = mapping.sort_values(["region", "y", "x"], ascending=[True, False, True])
     overlaps = pd.DataFrame(inter[["region", "y", "x", "overlap_frac"]]) #saves all overlap fractions, just for reference
-    return mapping.reset_index(drop=True), overlaps #returns DF with columns: region, y, x, overlap_frac, assignment, cell_id. Each row is a cell that has been assigned to a region. Also returns a DF with all overlaps (even those that were not assigned to a region).
+    return mapping.reset_index(drop=True), overlaps #returns DF with columns: region, y, x, overlap_frac, assignment, cell_id. Also returns a DF with all overlaps.
 
 
 #plots regions and cells (indicating the cell center)
@@ -94,7 +92,7 @@ def compute_year(year, make_cf, name, cutout_dir, out_dir, attrs):
     source = os.path.join(cutout_dir, f"moldova_era5_{year}.nc") #filepath to read ERA5 data
     output = os.path.join(out_dir, f"cf_{name}_hourly_{year}.nc") #filepath to save hourly CF
 
-    #using atlite to translate wind speeds to CFs 
+    #using atlite to translate weather data to CFs 
     cutout = atlite.Cutout(source) #creates cutout from ERA5 data
     cf = make_cf(cutout)
     cf.attrs.update({"units": "capacity factor (0-1)", "time_zone": "UTC", **(attrs or {})}) #adds attributes; values in attrs (e.g. units) override the defaults
@@ -102,22 +100,28 @@ def compute_year(year, make_cf, name, cutout_dir, out_dir, attrs):
     print(f"{year}: hourly CF computed ({cf.sizes['time']} hours)")
     return output
 
-def run_regional(make_cf, name, years, cutout_dir, out_dir, regions_file, attrs=None):
-    """Compute hourly CFs for all years and save by region"""
-    os.makedirs(out_dir, exist_ok=True) #creates cf_output
+def run_regional(make_cf, name, years, cutout_dir, out_dir, regions_file, attrs=None,
+                 summary="mean", seed=42):
+    """Compute hourly CFs for all years and save by region.
+
+    summary = "mean"   -> summary columns are the average of all cells in the region (used for solar)
+    summary = "random" -> summary columns are the values of ONE randomly chosen cell per region (used for wind).
+                          The cell is chosen once and used for all years; `seed` makes the choice repeatable.
+    """
+    if summary not in ("mean", "random"):
+        raise ValueError('summary must be "mean" or "random"')
+    os.makedirs(out_dir, exist_ok=True) #creates the output folder
     
     files = {}
     for y in years:
-             f= compute_year(y, make_cf, name, cutout_dir, out_dir, attrs)#calculates CF for all grid cells for the year Y 
-             if f: 
-                 files[y]= f
-       
-        #loads regions 
+        files[y] = compute_year(y, make_cf, name, cutout_dir, out_dir, attrs) #calculates CF for all grid cells for the year y
+
+    #loads regions 
     regions = load_regions(regions_file)
      
     #determines which cell belongs to which region 
     with xr.open_dataarray(next(iter(files.values()))) as da:
-            grid_x, grid_y = da.x.values, da.y.values
+        grid_x, grid_y = da.x.values, da.y.values
     cells = cell_polygons(grid_x, grid_y)
     mapping, overlaps = map_cells_to_regions(cells, regions)
     mapping.to_csv(os.path.join(out_dir, "cell_region_mapping.csv"), index=False)
@@ -125,24 +129,47 @@ def run_regional(make_cf, name, years, cutout_dir, out_dir, regions_file, attrs=
     plot_mapping(cells, regions, mapping, os.path.join(out_dir, "cell_region_map.png"))
     print("\nCells per region:")
     print(mapping.groupby("region").size().to_string())
+
+    # if summary="random": pick ONE cell per region, once, so the same cell is used for every year
+    chosen = {}
+    if summary == "random":
+        rng = np.random.default_rng(seed) #fixed seed -> the same cells are chosen every time the script runs
+        for reg, grp in mapping.groupby("region"):
+            chosen[reg] = str(rng.choice(grp["cell_id"].values))
+        pd.DataFrame({"region": list(chosen.keys()), "chosen_cell_id": list(chosen.values())}) \
+          .to_csv(os.path.join(out_dir, "chosen_random_cells.csv"), index=False) #records which cell was used
+        print("\nRandomly chosen cell per region (seed = %d):" % seed)
+        for reg, cid in chosen.items():
+            print(f"  {reg}: {cid}")
      
-    # one workbook per year, one sheet per region, one column per grid cell
+    # one workbook per year, one sheet per region.
+    # columns: local time, summary CF (0-1), summary CF (%), then one column per grid cell
     for year, f in files.items():   
-            with xr.open_dataarray(f) as da:
-                cf = da.load()
-            times = pd.DatetimeIndex(cf.time.values)
-            #all time until this line are in UTC; this converts it to Moldovan time (not accounting for daylight savings)
-            local = times.tz_localize("UTC").tz_convert(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
-            out = os.path.join(out_dir, f"{name}_cf_by_region_{year}.xlsx")
-            with pd.ExcelWriter(out) as xw:
-                for reg, grp in mapping.groupby("region"): #for each region, get the cells that belong to it 
-                    regional_cf = cf.sel(y=xr.DataArray(grp["y"].values, dims="cell"),
-                                 x=xr.DataArray(grp["x"].values, dims="cell"),
-                                 method="nearest")
-                    df = pd.DataFrame(regional_cf.transpose("time", "cell").values,
-                                      index=times, columns=grp["cell_id"].values)
-                    df.index.name = "time_utc"
-                    df.insert(0, "time_local_UTC+2", local)
-                    df.round(4).to_excel(xw, sheet_name= reg)
-            print(f"{year}: written {out}")
-    
+        with xr.open_dataarray(f) as da:
+            cf = da.load()
+        times = pd.DatetimeIndex(cf.time.values)
+        #all times until this line are in UTC; this converts them to Moldovan time (fixed UTC+2, no daylight saving)
+        local = times.tz_localize("UTC").tz_convert(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+        out = os.path.join(out_dir, f"{name}_cf_by_region_{year}.xlsx")
+        with pd.ExcelWriter(out) as xw:
+            for reg, grp in mapping.groupby("region"): #for each region, get the cells that belong to it 
+                regional_cf = cf.sel(y=xr.DataArray(grp["y"].values, dims="cell"),
+                                     x=xr.DataArray(grp["x"].values, dims="cell"),
+                                     method="nearest")
+                df = pd.DataFrame(regional_cf.transpose("time", "cell").values,
+                                  index=times, columns=grp["cell_id"].values)
+                df.index.name = "time_utc"
+
+                # summary values for each hour (calculated before the text column is added)
+                if summary == "mean":
+                    values = df.mean(axis=1)        # average over all cells of the region
+                    label = "regional_avg"
+                else:
+                    values = df[chosen[reg]].copy() # values of the randomly chosen cell
+                    label = "random_cell"
+
+                df.insert(0, "time_local_UTC+2", local)
+                df.insert(1, f"{label}_cf", values)            # 0-1
+                df.insert(2, f"{label}_pct", values * 100)     # 0-100 %, for LEAP
+                df.round(4).to_excel(xw, sheet_name=reg)
+        print(f"{year}: written {out}")
