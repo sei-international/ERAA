@@ -1,10 +1,16 @@
 """
-The purpose of this script is to fit the relationship between daily electricity demand & temperature for 
-every region of Moldova, 2021-2025, using USAID 2024 method. 
+The purpose of this script is to fit the relationship between daily electricity demand & temperature for
+every region of Moldova, 2021-2025, using USAID 2024 method.
 This script returns one cubic polynomial per region per year then averaged across the years.
 
+Input load: hourly Final Energy Demand (FED) from make_fed_linear.py (sheets "Right bank FED" and
+"Left bank FED"). These values are already cleaned:
+    * all on fixed UTC+2 (no daylight saving) - the left bank was converted in the corrected load file
+    * flagged single-hour errors replaced (see the 'Corrections' sheet of the corrected load file)
+so this script does no time-zone or error corrections of its own.
+
 1. Daily values. For each region and each calendar day (fixed UTC+2):
-       daily load        = mean of the day's 24 hourly loads (MW)
+       daily load        = mean of the day's 24 hourly FED values (MW)
        daily temperature = mean of the day's 24 hourly regional temperatures (deg C)
 
 2. Yearly cubic. Least-squares fit for every region and year:
@@ -15,52 +21,39 @@ This script returns one cubic polynomial per region per year then averaged acros
    lowest yearly maximum). Outside it, hold the curve flat at the edge value:
        f(T) = polyval(avg coefficients, clip(T, T_valid_min, T_valid_max))
 
-Time alignment: ALL data is put into UTC+2 (no daylight saving):
-    * Right bank: already fixed UTC+2. 
-    * Left bank: local clock with daylight saving (Europe/Chisinau). Summer hours are
-      moved one hour earlier; the non-existent spring hour (a filler copy in the file)
-      is dropped; the autumn hour that occurs twice in local time is restored - split in
-      half if the two hours were summed into one row, else interpolated.
-
 Outputs (fit_output/)
     demand_temperature_cubic_2021_2025.xlsx
         Average cubic   per region: averaged MW coefficients, valid range, years used
         Cubic by year   per region and year: coefficients (MW), R2,
                         temperature range, status (used / excluded and why)
         Daily data      the daily points used in the fits
-        Data fixes      corrections made to the load data (spikes, DST)
-   
 """
 
 import sys
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
 #Settings
 BASE = Path(__file__).resolve().parent
-LOAD_FILE = BASE / "Historical hourly electricity load.xlsx"
+LOAD_FILE = Path(r"C:\Users\ehina\OneDrive - SEI\GA GUMA - WP 2 Electricity Resource Adequacy Assessment\Modeling\Python\net-to-fed\Historical_hourly_FED_LINEARINTERP.xlsx")
+RIGHT_SHEET = "Right bank FED"
+LEFT_SHEET = "Left bank FED"
 TEMP_DIR = BASE / "temperature_values"
 OUT_DIR = BASE / "fit_output"
 YEARS = range(2021, 2026)
-FIXED_TZ = "Etc/GMT-2"            # fixed UTC+2
-LEFT_BANK_TZ = "Europe/Chisinau"  # local time with daylight savings
 DEGREE = 3
 
 LEFT_BANK_TAB = None   # name of the left-bank tab in the temperature workbooks;
-                       # None = the one tab that isn't A-F
 
-# Region-years left out of the fits
+# Region-years left out of the fits (problems in the original data that the FED values still carry)
 EXCLUDE = {
-    (2024, "A"): "2024 is a scaled copy of 2023 (r = 0.999)",
-    (2024, "B"): "2024 is an exact copy of 2023",
-    (2024, "D"): "2024 is an exact copy of 2023",
-    (2024, "E"): "2024 is an exact copy of 2023",
-    (2024, "F"): "2024 is an exact copy of 2023",
+    (2024, "A"): "2024 load is a scaled copy of 2023 (r = 0.999)",
+    (2024, "B"): "2024 load is an exact copy of 2023",
+    (2024, "D"): "2024 load is an exact copy of 2023",
+    (2024, "E"): "2024 load is an exact copy of 2023",
+    (2024, "F"): "2024 load is an exact copy of 2023",
 }
 # Days left out of the fits (events / filled data)
 EXCLUDE_DAYS = {
@@ -68,11 +61,8 @@ EXCLUDE_DAYS = {
     "2022-11-23": "blackout",
     "2022-10-30": "left bank: whole day copied from 2023-10-29",
 }
-# Single-hour errors, given in the original timestamps of the load data
-SPIKES = [
-    ("C", "2025-02-04 18:30"), ("C", "2025-11-20 15:30"), ("C", "2025-12-12 03:30"),
-    ("LEFT", "2023-09-09 02:30"),
-]
+# --------------------------------------------------------------------------
+
 
 #Helper functions
 def to_timestamps(col):
@@ -90,8 +80,9 @@ def year_of(cell):
         return None
 
 
-def read_right_bank(year, raw, fixes):
-    ## The right bank is already in fixed UTC+2, so the timestamps use .floor to round an hour down (ie 7:30 --> 7:00)
+def read_right_bank(year, raw):
+    """Hourly FED (MW) of Regions A-F for one year, indexed by hour start (UTC+2).
+    Year in row 1 above the timestamp column, region names in row 2; timestamps hh:30 -> hour hh."""
     col0 = next((c for c in raw.columns if year_of(raw.iat[0, c]) == year), None)
     if col0 is None:
         return None
@@ -100,80 +91,37 @@ def read_right_bank(year, raw, fixes):
     ok = t.notna()
     names = [str(n).replace("Region", "").strip() for n in raw.iloc[1, col0 + 1:col0 + 7]]
     df = pd.DataFrame(block.loc[ok].iloc[:, 1:].astype(float).values,
-                      index=t[ok].values, columns=names)
-    for reg, ts in SPIKES:
-        ts = pd.Timestamp(ts)
-        if reg in df.columns and ts in df.index:
-            fixes.append(dict(series=reg, time=ts, value_MW=round(df.at[ts, reg], 1),
-                              action="single-hour error -> interpolated"))
-            df.at[ts, reg] = np.nan
-    df.index = df.index.floor("h")             
-    df = df[~df.index.duplicated()]
-    return df.interpolate(limit=3)
+                      index=pd.DatetimeIndex(t[ok].values).floor("h"), columns=names)
+    return df[~df.index.duplicated()]
 
 
-def read_left_bank(year, raw, fixes):
+def read_left_bank(year, raw):
+    """Hourly FED (MW) of the left bank for one year, indexed by hour start (UTC+2).
+    Year in row 2 above the timestamp column, values in the next column."""
     col = next((c for c in raw.columns if year_of(raw.iat[1, c]) == year), None)
     if col is None:
         return None
     t = to_timestamps(raw.iloc[2:, col])
     v = pd.to_numeric(raw.iloc[2:, col + 1], errors="coerce")
     ok = t.notna()
-    s = pd.Series(v[ok].values, index=t[ok].values, dtype=float)
-    for reg, ts in SPIKES:
-        ts = pd.Timestamp(ts)
-        if reg == "LEFT" and ts in s.index:
-            fixes.append(dict(series="Left bank", time=ts, value_MW=round(s[ts], 1),
-                              action="single-hour error -> interpolated"))
-            s[ts] = np.nan
-
-    # local clock with DST -> fixed UTC+2
-    label = s.index.floor("h")
-    local = label.tz_localize(LEFT_BANK_TZ,
-                              ambiguous=np.ones(len(label), bool),   # repeated hour = summer time
-                              nonexistent="NaT")
-    for ts in label[local.isna()]:
-        fixes.append(dict(series="Left bank", time=ts, value_MW=round(s[label == ts].iloc[0], 1),
-                          action="spring DST: non-existent local hour (filler copy) dropped"))
-    keep = ~local.isna()
-    s = pd.Series(s.values[keep], index=local[keep].tz_convert(FIXED_TZ).tz_localize(None))
-    s = s[~s.index.duplicated()]
-
-    # autumn: the hour lost by the shift -> split a summed (doubled) neighbour, or interpolate
-    full = pd.date_range(f"{year}-01-01", f"{year}-12-31 23:00", freq="h")
-    s = s.reindex(full)
-    h = pd.Timedelta("1h")
-    for gap in s.index[s.isna()]:
-        if gap.month != 10:
-            continue
-        split = False
-        for nb, other in ((gap - h, gap - 2 * h), (gap + h, gap + 2 * h)):
-            if nb in s.index and other in s.index and \
-                    s[nb] > 1.6 * np.nanmean([s[other], s.get(gap + (gap - nb), np.nan)]):
-                fixes.append(dict(series="Left bank", time=nb, value_MW=round(s[nb], 1),
-                                  action="autumn DST: two hours summed in one row -> split in half"))
-                s[gap] = s[nb] = s[nb] / 2
-                split = True
-                break
-        if not split:
-            fixes.append(dict(series="Left bank", time=gap, value_MW=np.nan,
-                              action="autumn DST: missing hour after shift -> interpolated"))
-    return s.interpolate(limit=3)
+    s = pd.Series(v[ok].values, index=pd.DatetimeIndex(t[ok].values).floor("h"), dtype=float)
+    return s[~s.index.duplicated()]
 
 
 def read_load():
-    rb = pd.read_excel(LOAD_FILE, sheet_name="Right bank", header=None)
-    lb = pd.read_excel(LOAD_FILE, sheet_name="Left bank", header=None)
-    fixes, out = [], {}
+    """{year: DataFrame of hourly FED, columns A-F and LEFT}."""
+    rb = pd.read_excel(LOAD_FILE, sheet_name=RIGHT_SHEET, header=None)
+    lb = pd.read_excel(LOAD_FILE, sheet_name=LEFT_SHEET, header=None)
+    out = {}
     for y in YEARS:
-        r = read_right_bank(y, rb, fixes)
-        l = read_left_bank(y, lb, fixes)
+        r = read_right_bank(y, rb)
+        l = read_left_bank(y, lb)
         if r is None or l is None:
             print(f"{y}: load data not found - skipped")
             continue
         r["LEFT"] = l
         out[y] = r
-    return out, pd.DataFrame(fixes)
+    return out
 
 
 def read_temperature(year):
@@ -202,7 +150,7 @@ def match_regions(load_cols, temp_cols):
 #MAIN
 def main():
     OUT_DIR.mkdir(exist_ok=True)
-    loads, fixes = read_load()
+    loads = read_load()
     year_rows, daily_all, regions = [], [], None
     bad_days = pd.to_datetime(list(EXCLUDE_DAYS))
     a_cols = [f"a{k}" for k in range(DEGREE, -1, -1)]
@@ -278,7 +226,6 @@ def main():
         avg.round(8).to_excel(xw, sheet_name="Average cubic", index=False)
         by_year.round(8).to_excel(xw, sheet_name="Cubic by year", index=False)
         daily.round(3).to_excel(xw, sheet_name="Daily data")
-        fixes.to_excel(xw, sheet_name="Data fixes", index=False)
         for ws in xw.sheets.values():
             ws.freeze_panes = "B2"
             for col in ws.columns:

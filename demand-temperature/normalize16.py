@@ -2,6 +2,10 @@
 The purpose of this script is to execute Steps 2-4 of the USAID (2024) method per region.
 This code generates 7 regions x 3 future years x 16 climate years (2010-2025) of hourly load.
 
+Input load: hourly Final Energy Demand (FED) - the same workbook and sheets as the fit
+(poly_fit.py: LOAD_FILE, sheets "Right bank FED" and "Left bank FED"). These values are already
+on fixed UTC+2 (no daylight saving) and cleaned, so no time or error corrections are made here.
+
 It performs the following steps:
 
 1. Calculate the normal temperature (per region, per calendar day)
@@ -9,12 +13,13 @@ It performs the following steps:
 
 2. Normalize the base year (2025)
        for each day d in 2025:  delta_d = f(T_base,d) - f(T_normal,d)            (MW)
-       normalized load(h) = actual load(h) - delta_d   for all 24 hours of day d
+       normalized load(h) = FED(h) - delta_d   for all 24 hours of day d
 
-3. Scale to each future year
-       k = target / normalized peak   (TARGET_TYPE = "peak", as in the report, MW)
-       scaled load = normalized load x k
-   A region without a target keeps k = 1 (no growth) and a warning is printed.
+3. Scale to each future year - ONE growth factor k per future year for all 7 regions together
+       k = growth of annual final electricity consumption relative to the base year (K_FACTORS),
+           from Moldelectrica's TYNDP 2025-2034 (base scenario, both banks, incl. electric vehicles)
+       scaled load = normalized load x k     (same k for every region)
+   A future year without a k keeps k = 1 (no growth) and a warning is printed.
 
 4. Climate years (put the temperature effect back)
        for climate year y and day d:  delta_d = f(T_y,d) - f(T_normal,d)  (MW)
@@ -28,8 +33,8 @@ Outputs (normalized_output/)
         <region> tabs    rows = 8,760 hours (UTC+2, base-year calendar),
                          columns = climate years (MW)
     base_and_inputs.xlsx
-        Base year        per region: actual, temperature effect, normalized load (MW)
-        Scaling          per region x future year: target and scale factor k
+        Base year        per region: FED, temperature effect, normalized load (MW)
+        Scaling          per future year: k, its source and the implied peak (same k for all regions)
         Normal temperature, Polynomials used, Notes
     temperature_values/daily_temperature_by_region.csv   cache of daily temperatures
 """
@@ -43,9 +48,9 @@ import pandas as pd
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
-# same load cleaning / time alignment (UTC+2) as the fits
-from new_fit_demand_temperature import (LOAD_FILE, TEMP_DIR, read_right_bank,
-                                        read_left_bank, read_temperature, match_regions)
+# same input workbook, sheets and reading functions as the fit
+from poly_fit import (LOAD_FILE, RIGHT_SHEET, LEFT_SHEET, TEMP_DIR, read_right_bank,
+                      read_left_bank, read_temperature, match_regions)
 
 #Settings/global variables
 BASE_YEAR = 2025
@@ -53,13 +58,20 @@ CLIMATE_YEARS = range(2010, 2026)          # weather years applied in step 4
 NORMAL_YEARS = range(2010, 2026)           # years averaged for the "normal" temperature (used in step 2)
 FUTURE_YEARS = [2028, 2030, 2035]
 
-TARGET_TYPE = "peak"                       # "peak" (MW)
-# One target per future year for all 7 regions together: MW (peak) or GWh (energy).
+# Growth factor k per future year, relative to the base year (2025), for all 7 regions together.
+# Source: Moldelectrica, TYNDP 2025-2034 (Romanian version), base scenario ("scenariul de baza"):
+# final electricity consumption (Table 14 right bank + Table 17 left bank) + electric vehicles (Table 16),
+#   2025: 5,974 GWh | 2028: 6,337 GWh | 2030: 6,609 GWh | 2033: 6,987 GWh
 # None = no scaling (k = 1).
-TARGETS = {
-    2028: 962,
-    2030: 1023,
-    2035: 1044,
+K_FACTORS = {
+    2028: 1.061,   # 6,337 / 5,974
+    2030: 1.106,   # 6,609 / 5,974
+    2035: 1.214,   # extrapolated: 2033 value grown 2 more years at the 2030-2033 rate (1.87 %/yr)
+}
+K_SOURCES = {
+    2028: "TYNDP 2025-2034, base scenario, final consumption incl. EV, both banks, 2028/2025",
+    2030: "TYNDP 2025-2034, base scenario, final consumption incl. EV, both banks, 2030/2025",
+    2035: "extrapolated from TYNDP 2025-2034 (forecast ends 2033) at the 2030-2033 growth rate",
 }
 
 FIT_FILE = BASE / "fit_output" / "demand_temperature_cubic_2021_2025.xlsx"
@@ -103,11 +115,11 @@ def daily_temperatures(years):
 
 
 def base_year_load():
-    rb = pd.read_excel(LOAD_FILE, sheet_name="Right bank", header=None)
-    lb = pd.read_excel(LOAD_FILE, sheet_name="Left bank", header=None)
-    fixes = []
-    load = read_right_bank(BASE_YEAR, rb, fixes)
-    load["LEFT"] = read_left_bank(BASE_YEAR, lb, fixes)
+    """Hourly FED (MW) of the base year, columns A-F and LEFT, every hour of the year (UTC+2)."""
+    rb = pd.read_excel(LOAD_FILE, sheet_name=RIGHT_SHEET, header=None)
+    lb = pd.read_excel(LOAD_FILE, sheet_name=LEFT_SHEET, header=None)
+    load = read_right_bank(BASE_YEAR, rb)
+    load["LEFT"] = read_left_bank(BASE_YEAR, lb)
     full = pd.date_range(f"{BASE_YEAR}-01-01", f"{BASE_YEAR}-12-31 23:00", freq="h")
     return load.reindex(full).interpolate(limit=3)
 
@@ -157,7 +169,7 @@ def main():
             .reindex(day_key).values
         actual = load[r]
         normalized = actual - delta_base
-        base_tabs[r] = pd.DataFrame({"actual_MW": actual, "temperature_effect_MW": delta_base,
+        base_tabs[r] = pd.DataFrame({"FED_MW": actual, "temperature_effect_MW": delta_base,
                                      "normalized_MW": normalized})
 
         # temperature effect of every climate year (MW per hour, same value for all 24 hours of a day)
@@ -172,20 +184,24 @@ def main():
             deltas[y] = d
         normalized_all[r], deltas_all[r] = normalized, deltas
 
-    # 3. one scale factor per future year, from the sum of all regions (coincident peak / energy)
+    # 3. one growth factor per future year (K_FACTORS), the same for every region
     national = pd.DataFrame(normalized_all).sum(axis=1)
     ref = national.max()
+    ref_energy = national.sum() / 1000
+    print(f"\nnormalized {BASE_YEAR}, all regions together: peak {ref:.1f} MW "
+          f"({national.idxmax():%Y-%m-%d %H:%M}), energy {ref_energy:,.0f} GWh")
     ks = {}
     for fy in FUTURE_YEARS:
-        target = TARGETS.get(fy)
-        if target is None:
-            print(f"WARNING: no {TARGET_TYPE} target for {fy} -> no scaling (k = 1)")
-            ks[fy] = 1.0
-        else:
-            ks[fy] = target / ref
-        scaling.append(dict(future_year=fy, target_type=TARGET_TYPE, target=target,
-                            normalized_reference_all_regions=ref, scale_factor_k=ks[fy]))
-        print(f"{fy}: target {target} | normalized {TARGET_TYPE} of all regions {ref:.1f} | k = {ks[fy]:.3f}")
+        k = K_FACTORS.get(fy)
+        if k is None:
+            print(f"WARNING: no k for {fy} -> no scaling (k = 1)")
+            k = 1.0
+        ks[fy] = k
+        scaling.append(dict(future_year=fy, scale_factor_k=k, source=K_SOURCES.get(fy, ""),
+                            normalized_base_peak_MW=ref, implied_peak_MW=k * ref,
+                            normalized_base_energy_GWh=ref_energy, implied_energy_GWh=k * ref_energy))
+        print(f"{fy}: k = {k:.3f} -> implied peak {k * ref:.1f} MW, energy {k * ref_energy:,.0f} GWh "
+              f"(normal weather)")
 
     for r in regions:
         normalized, deltas = normalized_all[r], deltas_all[r]
@@ -199,6 +215,7 @@ def main():
                 cols[y] = scaled.values + deltas[y]
                 s = pd.Series(cols[y], index=load.index)
                 summary.append(dict(future_year=fy, region=r, climate_year=y,
+                                    energy_GWh=s.sum() / 1000, peak_MW=s.max(),
                                     peak_hour=s.idxmax().strftime("%m-%d %H:%M"), min_MW=s.min()))
             outputs[fy][r] = pd.DataFrame(cols, index=pd.Index(load.index.strftime("%Y-%m-%d %H:%M"),
                                                                name=f"hour_{BASE_YEAR}_calendar_UTC+2"))
@@ -221,16 +238,18 @@ def main():
 
     # ---- Excel: base year and inputs
     notes = pd.DataFrame({"note": [
+        f"Input load: hourly final energy demand (FED) from {LOAD_FILE.name} "
+        f"(sheets '{RIGHT_SHEET}' and '{LEFT_SHEET}'), fixed UTC+2, already cleaned.",
         f"Base year {BASE_YEAR}; climate years {min(CLIMATE_YEARS)}-{max(CLIMATE_YEARS)}; normal temperature = "
         f"mean of {min(NORMAL_YEARS)}-{max(NORMAL_YEARS)} per calendar day.",
-        "f(T) = averaged cubic per region in MW (fit_demand_temperature.py), held flat outside its valid "
-        "temperature range.",
-        "Normalize: load - [f(T_base) - f(T_normal)] per day (MW, same for all 24 hours).",
-        f"Scale: one target per future year; k = target / {TARGET_TYPE} of the sum of all regions' normalized "
-        "load; the same k is applied to every region. Years without a target: k = 1.",
+        "f(T) = averaged cubic per region in MW (poly_fit.py, fitted on the same FED data), held flat "
+        "outside its valid temperature range.",
+        "Normalize: FED - [f(T_base) - f(T_normal)] per day (MW, same for all 24 hours).",
+        "Scale: one growth factor k per future year (K_FACTORS, sources in the Scaling sheet), applied to every "
+        "region: growth of annual final electricity consumption relative to the base year, Moldelectrica "
+        "TYNDP 2025-2034 base scenario. Assumes the peak grows at the same rate as annual consumption.",
         "Climate year y: scaled load + [f(T_y) - f(T_normal)] per day (MW, not scaled by k).",
         "Rows follow the base-year calendar (UTC+2, 8,760 h); weather matched by calendar date; 29 Feb dropped.",
-        "Load in A, B, D, E, F is NET of distributed PV.",
     ]})
     path = OUT_DIR / "base_and_inputs.xlsx"
     with pd.ExcelWriter(path, engine="openpyxl") as xw:

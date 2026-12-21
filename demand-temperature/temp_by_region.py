@@ -1,7 +1,7 @@
 """ 
 The purpose of this script is to sort hourly temperature data by region and year for climate years 2010-2025. 
 
-This file returns the hourly temperature for every ERA5 grid cell, organised by region.
+This file returns the hourly temperature for every ERA5 grid cell, organized by region.
 Output (in OUT_DIR):
     temperature_by_region_<year>.xlsx   one workbook per year (2010-2025)
     cell_region_mapping.csv            
