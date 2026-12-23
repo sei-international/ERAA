@@ -39,9 +39,9 @@ from openpyxl.styles import Font
 BASE = Path(__file__).resolve().parent
 CF_ROOT = BASE.parent / "RES availability curves"
 SOLAR_DIR = CF_ROOT / "solar_cf_output"
-WIND_DIR = CF_ROOT / "windcf_output"
+WIND_DIR = CF_ROOT / "wind_cf_corrected_nosmooth_output"
 SOLAR_CF = "solar_cf_by_region_{year}.xlsx"
-WIND_CF = "wind_cf_by_region_{year}.xlsx"
+WIND_CF = "wind_corrected_cf_by_region_{year}.xlsx"
 
 LOAD_FILE = Path(r"C:\Users\ehina\OneDrive - SEI\GA GUMA - WP 2 Electricity Resource Adequacy Assessment\Modeling\Data\From SEI US\Historical hourly electricity load_corrected.xlsx")
 DL_DIR = Path(r"C:\Users\ehina\OneDrive - SEI\GA GUMA - WP 2 Electricity Resource Adequacy Assessment\Modeling\Data\From SEI US\Transmission and distribution losses")

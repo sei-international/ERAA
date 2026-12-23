@@ -1,4 +1,6 @@
 """
+
+THIS CODE IS NOT USED-- it is vestigal and meant to show one option when interpolating distributed capacity.
 The purpose of this script is to convert the NET hourly regional electricity load in
 "Historical_hourly_electricity_load.xlsx" to "Final Energy Demand."
 
